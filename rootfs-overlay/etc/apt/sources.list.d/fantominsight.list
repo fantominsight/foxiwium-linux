@@ -1,0 +1,2 @@
+## Fantominsight / Foxiwium Linux package repository
+deb [arch=amd64 signed-by=/etc/apt/keyrings/fantominsight.asc] http://apt.fantominsight.com stable main

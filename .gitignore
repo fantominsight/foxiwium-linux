@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 rootfs/
+rootfs-i386/
 
 # Legacy hobby kernel (user maintains it separately)
 legacy-kernel/

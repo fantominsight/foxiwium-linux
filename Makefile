@@ -20,7 +20,7 @@
 
 BUILDDIR := build
 ROOTFS   := rootfs
-ISO      := $(BUILDDIR)/foxiwium.iso
+ISO      := $(BUILDDIR)/foxiwium-2.0-Garmr-amd64.iso
 
 QEMU     := qemu-system-x86_64
 QEMUFLAGS := -m 2048M -cpu max -smp 2 -accel kvm -nic user -display sdl

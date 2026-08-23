@@ -24,11 +24,20 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-ROOTFS="$PROJECT_DIR/rootfs"
-OVERLAY="$PROJECT_DIR/rootfs-overlay"
+# Target CPU architecture + Debian base suite:
+#   amd64 -> trixie (Debian 13), i386 -> bookworm (Debian 12).
+# NOTE: trixie dropped the i386 kernel entirely, so a 32-bit image must be
+# based on bookworm, which still ships linux-image-686-pae.
 MIRROR="${MIRROR:-http://deb.debian.org/debian}"
 SUITE="${SUITE:-trixie}"
-ARCH="amd64"
+ARCH="${ARCH:-amd64}"
+case "$ARCH/$SUITE" in
+    amd64/trixie)  KERNEL_PKG="linux-image-amd64";   ROOTFS="$PROJECT_DIR/rootfs" ;;
+    i386/bookworm) KERNEL_PKG="linux-image-686-pae"; ROOTFS="$PROJECT_DIR/rootfs-i386" ;;
+    i386/trixie)   echo "ERROR: Debian trixie has no i386 kernel; build with ARCH=i386 SUITE=bookworm" >&2; exit 1 ;;
+    *) echo "unsupported ARCH=$ARCH SUITE=$SUITE combination" >&2; exit 1 ;;
+esac
+OVERLAY="$PROJECT_DIR/rootfs-overlay"
 MARKER="$ROOTFS/.foxiwium-complete"
 HOSTNAME="foxiwium"
 USERNAME="fox"
@@ -36,7 +45,7 @@ ROOT_PASSWORD="${ROOT_PASSWORD:-breadyouroute4}"
 
 # Packages for a comfortable CLI system
 PACKAGES="
-linux-image-amd64
+$KERNEL_PKG
 initramfs-tools
 live-boot
 systemd systemd-sysv systemd-resolved
@@ -57,6 +66,27 @@ console-setup keyboard-configuration locales tzdata
 # Wayland is deliberately avoided: the target GPU (NVIDIA GeForce GT 210) only
 # has usable acceleration on X11 via the nouveau driver, and the Plasma X11
 # session (plasmax11) is made the only SDDM choice (see STEP 4b).
+# Bootloader packages for the Calamares installer. The live rootfs must contain
+# REAL grub packages (not only -bin): calamares' bootloader module runs
+# grub-install inside the target chroot, which is a copy of this rootfs.
+#  - grub-pc                  BIOS: /usr/lib/grub/i386-pc + debconf integration
+#  - grub-efi-amd64-bin       UEFI: x86_64-efi modules for grub-install
+#  - grub-efi-amd64-signed + shim-signed
+#                             Secure Boot: Debian's patched grub-install picks
+#                             the signed image and shim automatically.
+grub_packages="
+grub-pc
+grub-pc-bin
+grub-efi-amd64-bin
+"
+# Signed UEFI shim is only shipped for amd64; the i386 edition keeps plain
+# BIOS GRUB (its EFI payload on the ISO stays self-contained amd64 anyway).
+if [[ "$ARCH" == "amd64" ]]; then
+    grub_packages+="
+grub-efi-amd64-signed
+shim-signed
+"
+fi
 KDE_PACKAGES="
 kde-plasma-desktop
 sddm
@@ -67,11 +97,19 @@ fonts-noto-core
 calamares
 rsync
 parted
-grub-pc-bin
-grub-efi-amd64-bin
 efibootmgr
 os-prober
+$grub_packages
 "
+# 32-bit-only apps live here: VS Code (Microsoft ships amd64 debs only),
+# fi-ui (Fantominsight repo is amd64) and Telegram Desktop (upstream static
+# binary assembled by fetch-telegram.sh; the distro package is NOT used).
+if [[ "$ARCH" == "amd64" ]]; then
+    KDE_PACKAGES+="
+code
+fi-ui
+"
+fi
 
 say() { printf '\033[1;33m[rootfs]\033[0m %s\n' "$*"; }
 
@@ -156,16 +194,65 @@ sudo mount -t proc proc "$ROOTFS/proc"
 sudo mount --rbind /dev "$ROOTFS/dev"
 sudo mount --rbind /sys "$ROOTFS/sys"
 sudo cp -a "$OVERLAY/etc/." "$ROOTFS/etc/"
+# sources.list is templated per-suite (amd64->trixie, i386->bookworm)
+sed "s/@SUITE@/$SUITE/g" "$OVERLAY/etc/apt/sources.list.in" \
+    | sudo tee "$ROOTFS/etc/apt/sources.list" > /dev/null
+sudo rm -f "$ROOTFS/etc/apt/sources.list.in"
+# Build-time resolver: debootstrap may leave /etc/resolv.conf as a dangling
+# symlink into /run (bookworm does), which kills ALL DNS inside the chroot.
+# Write real nameservers over it (rm -f handles the symlink case); STEP 6
+# replaces this with the final fixed resolv.conf for shipped images.
+sudo rm -f "$ROOTFS/etc/resolv.conf"
+printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' \
+    | sudo tee "$ROOTFS/etc/resolv.conf" > /dev/null
+# The systemd-resolved postinst (runs mid-apt-install) swaps /etc/resolv.conf
+# back to the stub symlink -> keep that target valid inside the chroot too,
+# otherwise every download after the systemd install fails DNS resolution.
+sudo mkdir -p "$ROOTFS/run/systemd/resolve"
+printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' \
+    | sudo tee "$ROOTFS/run/systemd/resolve/stub-resolv.conf" > /dev/null
+# Force apt over IPv4 during the build: the host network's IPv6 route flaps,
+# which surfaces as random "Temporary failure resolving" in apt downloads.
+# Removed again in STEP 6 so shipped images keep normal resolver behaviour.
+echo 'Acquire::ForceIPv4 "true";' \
+    | sudo tee "$ROOTFS/etc/apt/apt.conf.d/99force-ipv4" > /dev/null
+
+# apt install with retries: the build host network occasionally flaps DNS
+# mid-download ("Temporary failure resolving"), which must not kill a
+# 30-minute build. Retry up to 3 times with an index refresh between tries.
+apt_install() {
+    local attempt
+    for attempt in 1 2 3; do
+        if chroot_cmd env DEBIAN_FRONTEND=noninteractive \
+            apt-get install -y -qq "$@"; then
+            return 0
+        fi
+        say "apt install failed (attempt $attempt/3), retrying ..."
+        sleep 15
+        chroot_cmd apt-get update -qq || true
+    done
+    echo "[rootfs] FATAL: apt install failed after 3 attempts" >&2
+    exit 1
+}
 
 say "STEP 3/6: apt update + install packages ..."
 chroot_cmd apt-get update -qq
-chroot_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    --no-install-recommends $PACKAGES
+apt_install --no-install-recommends $PACKAGES
 
 if [[ -n "${KDE_PACKAGES:-}" ]]; then
     say "STEP 3b/6: desktop (Plasma on Xorg, with Recommends) ..."
-    chroot_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-        $KDE_PACKAGES
+    apt_install $KDE_PACKAGES
+fi
+
+# Telegram Desktop: REMOVED from Debian trixie (only telegram-send remains).
+# Assemble the official upstream static binary (from the immutable snap
+# payload — no user data) into /opt with a .desktop launcher.
+# Upstream ships x86_64 binaries only — skipped on other architectures.
+if [[ "$ARCH" == "amd64" ]]; then
+    say "STEP 3c/6: Telegram Desktop (upstream build) ..."
+    bash "$SCRIPT_DIR/fetch-telegram.sh" "$ROOTFS"
+else
+    say "STEP 3c/6: Telegram Desktop skipped ($ARCH has no upstream binary)"
 fi
 
 say "STEP 4/6: configure system (users, services, locales, initramfs) ..."
@@ -203,6 +290,22 @@ fi
 # Regenerate initramfs with live-boot scripts + squashfs module
 chroot_cmd update-initramfs -u -k all
 
+# DNS: systemd-resolved is disabled for desktop builds, but its package leaves
+# /etc/resolv.conf as a symlink to /run/systemd/resolve/stub-resolv.conf. In
+# the installed system that target does not exist -> dangling symlink, DNS
+# dead after every Calamares install (users had to chroot-fix it by hand).
+# NetworkManager now owns a plain /etc/resolv.conf instead
+# (rootfs-overlay/etc/NetworkManager/conf.d/90-dns.conf, rc-manager=file).
+# Done here and again in STEP 5 so it always wins over the overlay/apt order.
+install_fixed_resolvconf() {
+    if [[ -L "$ROOTFS/etc/resolv.conf" ]]; then
+        sudo rm -f "$ROOTFS/etc/resolv.conf"
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' \
+            | sudo tee "$ROOTFS/etc/resolv.conf" >"$NULL_TARGET"
+    fi
+}
+install_fixed_resolvconf
+
 say "STEP 5/6: apply branding overlay ..."
 sudo cp -a "$OVERLAY/etc/." "$ROOTFS/etc/"
 sudo cp -a "$OVERLAY/usr/." "$ROOTFS/usr/"
@@ -211,11 +314,31 @@ sudo chmod 0644 "$ROOTFS/etc/profile.d/foxiwium.sh"
 # Installer + autostart scripts and calamares helpers
 sudo chmod 0755 "$ROOTFS/usr/bin/calamares-install-foxiwium" \
     "$ROOTFS/usr/bin/add-foxiwium-desktop-icon" \
-    "$ROOTFS/usr/bin/foxiwium-autostart"
+    "$ROOTFS/usr/bin/foxiwium-autostart" \
+    "$ROOTFS/usr/local/bin/fox-help" \
+    "$ROOTFS/usr/local/bin/foxiwium-nvidia"
 sudo chmod 0755 "$ROOTFS/usr/share/calamares/helpers/"calamares-foxiwium-*
 sudo chmod 0644 "$ROOTFS/etc/xdg/autostart/foxiwium-installer.desktop" \
     "$ROOTFS/usr/share/applications/foxiwium-installer.desktop"
 sudo chmod 0440 "$ROOTFS/etc/sudoers.d/foxiwium"
+
+# Offline NVIDIA driver pack for foxiwium-nvidia(8): the installer .run
+# matching this build's architecture, Debian's backport patch series and
+# the PCI-ID detect tables. Only arch-relevant .run files are bundled so
+# each ISO stays lean.
+NV_SRC="$PROJECT_DIR/assets/nvidia"
+if [[ -d "$NV_SRC" ]]; then
+    say "bundling offline NVIDIA driver pack -> /opt/nvidia-drivers ..."
+    case "$ARCH" in
+        amd64) NV_RUN_GLOB='NVIDIA-Linux-x86_64-*.run' ;;
+        i386)  NV_RUN_GLOB='NVIDIA-Linux-x86-*.run'    ;;
+    esac
+    sudo mkdir -p "$ROOTFS/opt/nvidia-drivers"
+    sudo cp -a "$NV_SRC/$NV_RUN_GLOB" "$ROOTFS/opt/nvidia-drivers/" 2>"$NULL_TARGET" || true
+    sudo cp -a "$NV_SRC/patches" "$NV_SRC/detect" "$ROOTFS/opt/nvidia-drivers/"
+    sudo cp -a "$NV_SRC/nvidia-branch.ids" "$ROOTFS/opt/nvidia-drivers/"
+    sudo chown -R root:root "$ROOTFS/opt/nvidia-drivers"
+fi
 
 # `cp -a` copies the overlay straight from the host, so every file keeps the
 # host uid (licheng = uid 1000). Inside the guest that uid belongs to the live
@@ -238,6 +361,8 @@ if [[ -d "$ROOTFS/etc/polkit-1/rules.d" ]]; then
 fi
 
 say "STEP 6/6: cleanup and finalize ..."
+install_fixed_resolvconf
+sudo rm -f "$ROOTFS/etc/apt/apt.conf.d/99force-ipv4"
 chroot_cmd apt-get clean
 sudo rm -rf "$ROOTFS/var/lib/apt/lists" "$ROOTFS/var/cache/apt/archives"
 sudo rm -f "$ROOTFS/root/.bash_history"

@@ -1,0 +1,358 @@
+#!/bin/bash
+# foxiwium-nvidia — NVIDIA driver manager for Foxiwium Linux.
+#
+# Nouveau (open) is the default and works out of the box. This tool installs
+# the proprietary driver when wanted/needed:
+#
+#   340.108  last driver for G8x/G9x/GT2xx  (GeForce 8xxx…GT 21x, e.g. GT 210)
+#   390.157  last driver for Fermi          (also covers Kepler/Maxwell/most Pascal)
+#   470      Kepler-only cards              (apt: nvidia-tesla-470-driver, online)
+#   latest   Maxwell and newer              (apt: nvidia-driver, online)
+#
+# The 340/390 branches are EOL upstream and cannot build against modern
+# kernels unpatched; this tool applies Debian's maintained backport series
+# (bundled under /opt/nvidia-drivers/patches/) to the official .run tree
+# before installing. Works fully OFFLINE for 340/390.
+#
+# Usage:
+#   foxiwium-nvidia                 status + detection
+#   foxiwium-nvidia detect          GPUs and recommended branch
+#   foxiwium-nvidia list            what is bundled / available
+#   foxiwium-nvidia install [auto|340|390|470|latest]
+#   foxiwium-nvidia remove          uninstall proprietary driver, restore nouveau
+
+set -uo pipefail
+
+PACK_DIR="/opt/nvidia-drivers"
+XORG_D="/etc/X11/xorg.conf.d"
+NOUVEAU_CONF="$XORG_D/20-foxiwium-video.conf"
+NVIDIA_CONF="$XORG_D/20-nvidia.conf"
+MODPROBE_CONF="/etc/modprobe.d/foxiwium-nvidia.conf"
+
+V340="340.108"; V390="390.157"
+NV_DL="https://us.download.nvidia.com/XFree86"
+
+# Patches meant for Debian's own module packaging flow / non-x86 arches;
+# they must NOT be applied when building through nvidia-installer.
+# disable-cc_version_check needs Debian's build-sanity-checks flow; we run
+# the installer with IGNORE_CC_MISMATCH=1 instead.
+PATCH_SKIP="
+separate-makefile-kbuild.patch
+KERNEL_UNAME.patch
+use-kbuild-compiler.patch
+use-kbuild-flags.patch
+build-sanity-checks.patch
+conftest-via-kbuild.patch
+conftest-verbose.patch
+not-silent.patch
+use-nv-kernel-ARCH.o_binary.patch
+ignore_xen_on_arm.patch
+arm-outer-sync.patch
+armhf-on-arm64-kernel.patch
+disable-cc_version_check.patch
+"
+
+say()  { printf '\033[1;36m[nv]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[nv]\033[0m %s\n' "$*"; }
+die()  { printf '\033[1;31m[nv] FATAL:\033[0m %s\n' "$*" >&2; exit 1; }
+
+arch_name() {
+    case "$(dpkg --print-architecture)" in
+        i386)   echo "x86" ;;
+        amd64)  echo "x86_64" ;;
+        *)      die "unsupported host architecture" ;;
+    esac
+}
+
+root_or_die() { [[ "$(id -u)" == "0" ]] || die "run as root (sudo foxiwium-nvidia ...)"; }
+
+nvidia_gpus() { # lines: "<pci> <id>"
+    lspci -Dnn 2>/dev/null | awk '/\[03(00|02)\]:/ && /\[10de:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]\]/' \
+        | sed -E 's/^([^ ]+) .*\[10de:([0-9a-f]{4})\].*/\1 10de\2/'
+}
+
+branch_of() { # branch_of <id like 10de0a65>
+    local b
+    b="$(awk -v i="$(echo "$1" | tr 'A-Z' 'a-z')" '$1 == i { print $2 }' \
+        "$PACK_DIR/nvidia-branch.ids" 2>/dev/null)"
+    echo "${b:-latest}"
+}
+
+too_old_for_legacy() { # true if card needs pre-340 legacy (304/96/71/173)
+    local id="$1" f up
+    up="$(echo "$id" | tr 'a-z' 'A-Z')"
+    # The older lists are supersets: a GPU supported by 340 also appears in
+    # e.g. 304xx.ids (GT 210 is in both), so presence in 340xx.ids wins.
+    grep -qix "$up" "$PACK_DIR/detect/nvidia-legacy-340xx.ids" 2>/dev/null \
+        && return 1
+    for f in 173xx 96xx 71xx 304xx; do
+        if grep -qix "$up" "$PACK_DIR/detect/nvidia-legacy-$f.ids" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+cmd_detect() {
+    local gpus found=0 id pci rec
+    gpus="$(nvidia_gpus)"
+    if [[ -z "$gpus" ]]; then
+        say "no NVIDIA GPU detected"; return 0
+    fi
+    while read -r pci id; do
+        found=1
+        rec="$(branch_of "$id")"
+        if too_old_for_legacy "$id"; then
+            printf '%s [%s]: too old even for 340.xx -> use nouveau\n' "$pci" "$id"
+        else
+            printf '%s [%s]: recommended branch -> %s\n' "$pci" "$id" "$rec"
+        fi
+    done <<< "$gpus"
+    [[ $found == 1 ]]
+}
+
+cmd_list() {
+    local arch f
+    arch="$(arch_name)"
+    say "bundled offline installers ($PACK_DIR):"
+    for f in "$PACK_DIR"/NVIDIA-Linux-"$arch"-*.run; do
+        [[ -e "$f" ]] || { warn "  none"; break; }
+        echo "  $(basename "$f")"
+    done
+    say "via internet (apt):"
+    case "$(base_suite)" in
+        bookworm) echo "  470   <- nvidia-tesla-470-driver ; latest <- nvidia-driver" ;;
+        trixie|*) echo "  latest <- nvidia-driver (Kepler cards: use bundled 390.157 or nouveau)" ;;
+    esac
+}
+
+base_suite() {
+    local s
+    s="$(grep -ohE '\b(trixie|bookworm|bullseye|forky)\b' \
+        /etc/apt/sources.list \
+        /etc/apt/sources.list.d/*.list \
+        /etc/apt/sources.list.d/*.sources 2>/dev/null | head -n1)"
+    echo "${s:-unknown}"
+}
+
+headers_ready() {
+    [[ -d "/lib/modules/$(uname -r)/build" ]] \
+        && command -v make >/dev/null && command -v gcc >/dev/null
+}
+
+ensure_build_deps() {
+    if headers_ready; then return 0; fi
+    say "installing build dependencies (linux-headers, compiler) ..."
+    apt-get update -qq || warn "apt-get update failed (offline?)"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+        "linux-headers-$(uname -r)" build-essential \
+        || die "cannot install build deps; check network and apt sources"
+}
+
+stop_display_manager() {
+    if systemctl is-active --quiet sddm 2>/dev/null; then
+        say "stopping SDDM (graphical session will close)"
+        systemctl stop sddm
+    fi
+}
+
+apply_series() { # apply_series <srcdir> <branch>
+    local srcdir="$1" branch="$2" p raw has_uvm=0 skipped=0 applied=0
+    [[ -d "$srcdir/uvm" ]] && has_uvm=1
+    pushd "$srcdir" >/dev/null || die "cd $srcdir failed"
+    # local fix-ups first: vanilla .run trees differ from Debian's orig
+    # tarballs in a few bytes (e.g. a missing line continuation)
+    local ldir="$PACK_DIR/patches/$branch-local"
+    if [[ -d "$ldir" ]]; then
+        for p in "$ldir"/*.patch; do
+            [[ -e "$p" ]] || continue
+            patch -p1 --forward --silent -i "$p" \
+                || { popd >/dev/null; die "local patch failed: $(basename "$p")"; }
+        done
+    fi
+    while IFS= read -r p; do
+        raw="$p"
+        # "#HAS_UVM#xxx.patch" applies only to trees shipping the uvm module.
+        if [[ "$raw" == "#HAS_UVM#"* ]]; then
+            [[ $has_uvm == 1 ]] || { skipped=$((skipped+1)); continue; }
+            raw="${raw#'#HAS_UVM#'}"
+        fi
+        [[ -z "$raw" || "$raw" == \#* ]] && continue
+        grep -qx "$raw" <<< "$PATCH_SKIP" && { skipped=$((skipped+1)); continue; }
+        if ! patch -p1 --forward --silent -i "$PACK_DIR/patches/$branch/$raw"; then
+            popd >/dev/null
+            die "patch failed: $raw (tree kept in $srcdir)"
+        fi
+        applied=$((applied+1))
+    done < "$PACK_DIR/patches/$branch/series.in"
+    popd >/dev/null
+    say "applied $applied kernel-compat patches ($skipped packaging patches skipped)"
+}
+
+post_configure() { # blacklist nouveau, fix xorg, refresh initramfs
+    cat > "$MODPROBE_CONF" <<'EOF'
+# Installed by foxiwium-nvidia: proprietary NVIDIA replaces nouveau.
+blacklist nouveau
+blacklist lbm-nouveau
+alias nouveau off
+alias lbm-nouveau off
+EOF
+    if [[ -f "$NOUVEAU_CONF" && ! -f "$NOUVEAU_CONF.nouveau-backup" ]]; then
+        mv "$NOUVEAU_CONF" "$NOUVEAU_CONF.nouveau-backup"
+    fi
+    cat > "$NVIDIA_CONF" <<EOF
+# Installed by foxiwium-nvidia. Delete this file (and restore
+# 20-foxiwium-video.conf.nouveau-backup) to go back to nouveau.
+Section "Device"
+    Identifier "NVIDIA (proprietary)"
+    Driver     "nvidia"
+EndSection
+EOF
+    update-initramfs -u >/dev/null 2>&1 || warn "update-initramfs failed"
+}
+
+restore_nouveau_config() {
+    rm -f "$MODPROBE_CONF" "$NVIDIA_CONF"
+    if [[ -f "$NOUVEAU_CONF.nouveau-backup" ]]; then
+        mv "$NOUVEAU_CONF.nouveau-backup" "$NOUVEAU_CONF"
+    fi
+    update-initramfs -u >/dev/null 2>&1 || true
+}
+
+install_run_branch() { # install_run_branch <340|390>
+    local branch="$1" ver arch run work src
+    ver="$([ "$branch" == 340 ] && echo "$V340" || echo "$V390")"
+    arch="$(arch_name)"
+    run="$PACK_DIR/NVIDIA-Linux-$arch-$ver.run"
+
+    if [[ ! -s "$run" ]]; then
+        warn "$run not found, trying download (internet needed) ..."
+        run="/tmp/NVIDIA-Linux-$arch-$ver.run"
+        curl -fL --retry 3 --retry-all-errors -C - \
+            -o "$run" "$NV_DL/Linux-$arch/$ver/NVIDIA-Linux-$arch-$ver.run" \
+            || die "download failed"
+    fi
+
+    ensure_build_deps
+    stop_display_manager
+
+    work="$(mktemp -d /tmp/nv-install.XXXXXX)"
+    src="$work/src"
+    say "extracting $(basename "$run") ..."
+    sh "$run" -x --target "$src" >/dev/null || die "extraction failed"
+
+    [[ -d "$PACK_DIR/patches/$branch" ]] \
+        || die "patch series missing: $PACK_DIR/patches/$branch"
+    say "applying Debian backport series for $branch ..."
+    # Debian's series is written against the kernel-module subtree
+    apply_series "$src/kernel" "$branch"
+
+    say "building and installing NVIDIA $ver (module + userspace) ..."
+    pushd "$src" >/dev/null
+    IGNORE_CC_MISMATCH=1 ./nvidia-installer --silent --accept-license \
+        --no-questions --no-x-check || {
+        popd >/dev/null
+        cat /var/log/nvidia-installer.log 2>/dev/null | tail -30 >&2 || true
+        die "nvidia-installer failed — see /var/log/nvidia-installer.log"
+    }
+    popd >/dev/null
+    rm -rf "$work"
+
+    post_configure
+}
+
+install_apt_branch() { # install_apt_branch <470|latest>
+    local branch="$1" suite pkgs
+    suite="$(base_suite)"
+    if [[ "$suite" != bookworm && "$suite" != trixie ]]; then
+        die "unknown base suite '$suite'; install manually with apt"
+    fi
+    if [[ "$branch" == 470 ]]; then
+        if [[ "$suite" != bookworm ]]; then
+            die "Debian $suite has no 470 packages. For Kepler cards use: foxiwium-nvidia install 390  (bundled, offline) or stay on nouveau"
+        fi
+        pkgs="nvidia-tesla-470-driver firmware-misc-nonfree"
+    else
+        pkgs="nvidia-driver firmware-misc-nonfree"
+    fi
+    say "installing via apt: $pkgs"
+    stop_display_manager
+    apt-get update -qq || die "apt-get update failed (offline?)"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y $pkgs \
+        || die "apt install failed"
+    post_configure
+}
+
+cmd_install() {
+    local want="${1:-auto}" rec
+    root_or_die
+    if [[ "$want" == "auto" ]]; then
+        local gpus id pci
+        gpus="$(nvidia_gpus)"
+        [[ -n "$gpus" ]] || die "no NVIDIA GPU detected; specify branch: foxiwium-nvidia install <340|390|470|latest>"
+        read -r _pci _id <<< "$gpus"
+        if too_old_for_legacy "$_id"; then
+            warn "GPU $_pci [$_id] predates the 340 branch — nouveau stays active"
+            return 0
+        fi
+        want="$(branch_of "$_id")"
+        say "auto-detected: $_pci [$_id] -> branch $want"
+    fi
+
+    if lsmod | grep -q '^nvidia '; then
+        warn "an NVIDIA module is already loaded; run 'foxiwium-nvidia remove' first"
+        return 1
+    fi
+
+    case "$want" in
+        340|390) install_run_branch "$want" ;;
+        470|latest) install_apt_branch "$want" ;;
+        *) die "unknown branch '$want' (use auto|340|390|470|latest)" ;;
+    esac
+
+    say "done. REBOOT REQUIRED."
+    warn "if X fails after reboot: pick 'safe graphics / recovery' in GRUB,"
+    warn "then revert with: sudo foxiwium-nvidia remove"
+}
+
+cmd_remove() {
+    root_or_die
+    if command -v nvidia-installer >/dev/null; then
+        say "uninstalling (.run installation) ..."
+        stop_display_manager
+        nvidia-installer --silent --uninstall || warn "nvidia-installer --uninstall returned errors"
+    elif dpkg -l 2>/dev/null | grep -qE '^ii +nvidia(-tesla-[0-9]+)?-(driver|kernel-dkms)'; then
+        say "purging apt packages ..."
+        stop_display_manager
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y \
+            'nvidia*' 'libnvidia*' 'xserver-xorg-video-nvidia*' >/dev/null || true
+        apt-get autoremove -y >/dev/null || true
+    else
+        say "no proprietary NVIDIA installation found"
+    fi
+    restore_nouveau_config
+    apt-get install -y -qq xserver-xorg-video-nouveau >/dev/null 2>&1 || true
+    say "nouveau restored. REBOOT REQUIRED."
+}
+
+cmd_status() {
+    say "loaded kernel modules:"
+    lsmod | grep -E '^(nvidia|nouveau)' | awk '{ print "  " $1 }' || echo "  (none)"
+    if command -v nvidia-installer >/dev/null || \
+       dpkg -l 2>/dev/null | grep -qE '^ii +nvidia(-tesla)?'; then
+        say "proprietary driver: INSTALLED"
+    else
+        say "proprietary driver: not installed (nouveau default)"
+    fi
+    cmd_detect
+}
+
+case "${1:-status}" in
+    status)  shift; cmd_status "$@" ;;
+    detect)  shift; cmd_detect "$@" ;;
+    list)    shift; cmd_list "$@" ;;
+    install) shift; cmd_install "${1:-auto}" ;;
+    remove|nouveau) shift; cmd_remove "$@" ;;
+    -h|--help|help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command '$1' (see: foxiwium-nvidia help)" ;;
+esac

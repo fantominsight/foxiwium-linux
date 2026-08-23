@@ -25,9 +25,19 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 BUILD="$PROJECT_DIR/build"
-ROOTFS="$PROJECT_DIR/rootfs"
+# Target architecture — must match the rootfs that was built by
+# build-rootfs.sh with the same ARCH (amd64 -> rootfs/, i386 -> rootfs-i386/).
+ARCH="${ARCH:-amd64}"
+case "$ARCH" in
+    amd64) ROOTFS="$PROJECT_DIR/rootfs" ;;
+    i386)  ROOTFS="$PROJECT_DIR/rootfs-$ARCH" ;;
+    *) echo "unsupported ARCH=$ARCH (amd64|i386)" >&2; exit 1 ;;
+esac
 MARKER="$ROOTFS/.foxiwium-complete"
-ISO="$BUILD/foxiwium.iso"
+# Release naming: foxiwium-<version>-<Codename>-<arch>.iso
+# Bump VERSION/CODENAME here together with rootfs-overlay/etc/os-release.
+VERSION="2.0"; CODENAME="Garmr"
+ISO="$BUILD/foxiwium-${VERSION}-${CODENAME}-${ARCH}.iso"
 SQUASHFS_COMP="${SQUASHFS_COMP:-zstd}"
 
 # Never hard-code /dev/null in redirects (see build-rootfs.sh): if /dev/null is
@@ -87,4 +97,4 @@ echo "[iso] grub-mkrescue (BIOS + UEFI) ..."
 grub-mkrescue -o "$ISO" -R "$ISO_DIR"
 
 echo "[iso] done: $ISO ($(du -h "$ISO" | cut -f1))"
-echo "[iso] run:  qemu-system-x86_64 -cdrom $ISO -m 1024M"
+echo "[iso] run:  qemu-system-${ARCH} -cdrom $ISO -m 1024M"

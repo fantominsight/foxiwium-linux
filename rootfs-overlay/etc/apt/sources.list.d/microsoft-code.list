@@ -1,0 +1,2 @@
+## Microsoft VS Code repository
+deb [arch=amd64 signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/repos/code stable main

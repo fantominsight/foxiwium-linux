@@ -12,7 +12,59 @@
 
 ---
 
-## 0. Текущее состояние (2026-08-15)
+## 0. Текущее состояние (2026-08-21)
+
+**Починка Calamares / DNS / репозиторий (сделано 2026-08-21):**
+- **GRUB после установки ставится сам**: в rootfs теперь реальные пакеты
+  `grub-pc` (BIOS) + `grub-efi-amd64-bin/-signed` + `shim-signed` (UEFI и
+  Secure Boot; Debian-патченный grub-install сам берёт подписанный образ).
+  Раньше стояли только `-bin`, поэтому Calamares не могла поставить загрузчик,
+  и после установки приходилось вручную chroot+apt install grub-pc+
+  grub-install. Правка: `scripts/build-rootfs.sh` (grub_packages) +
+  `scripts/patch-rootfs.sh` (точечный апдейт готового rootfs без пересборки).
+- **DNS больше не умирает после установки**: `systemd-resolved` отключён, а
+  его висячий симлинк `/etc/resolv.conf → ../run/systemd/resolve/stub-resolv.conf`
+  (причина «нет интернета» в установленной системе) заменён обычным файлом;
+  NetworkManager ведёт resolv.conf сам
+  (`rootfs-overlay/etc/NetworkManager/conf.d/90-dns.conf`, rc-manager=file).
+  Ручной фикс «unlink + nameserver 8.8.8.8» больше не нужен.
+- **UEFI-fallback**: в `bootloader.conf` добавлен `efiBootLoaderId: "debian"` —
+  прекомпилированный grubx64.efi от Debian жёстко ждёт префикс /EFI/debian,
+  иначе fallback даёт GRUB-shell (calamares wiki "Debian GRUB + EFI").
+- **Репозиторий apt.fantominsight.com подключён из коробки** (live и
+  установленная система): sources.list.d/fantominsight.list + ключ в
+  keyrings (signed-by). Suite `stable`, компонент `main`; там fi-ui,
+  foxiwium-branding/kde-settings/sddm-theme/wallpapers/grub-theme,
+  fox-help, btop и пр. Проверено: `apt update` внутри rootfs проходит,
+  кандидаты видны.
+- Пересобран ISO из пропатченного rootfs (`build/foxiwium.iso`, ~1.9G),
+  live-загрузка в QEMU проверена до login-промпта по serial.
+- SSH-доступ к серверу 141.105.66.234: ключ ed25519 ("foxiwium") ещё НЕ
+  установлен в authorized_keys — нужен разовый ssh-copy-id от владельца.
+
+**E2E-тест установки (сделано 2026-08-21):** `scripts/test-install-build.sh`
+(выполнять ТОЛЬКО в контейнере) воспроизводит шаги Calamares над реальным
+squashfs из ISO: разметка → unpackfs → chroot grub-install → update-grub →
+fstab. Результат: **BIOS (msdos, i386-pc) и UEFI (GPT, x86_64-efi с
+shim+signed grub на ESP) обе установленные системы доходят до `foxiwium
+login:` в QEMU/OVMF.** Нюансы контейнера: нет udev → узлы /dev/loopNpN не
+создаются (обход: loop c --offset/--sizelimit по выводу parted; grub-install
+с явным --modules), и grub-mkconfig пишет root=/dev/loopN (обход:
+GRUB_DEVICE="UUID=..." в /etc/default/grub). В реальном Calamares этих
+проблем нет — его mount.conf биндит /run/udev в target.
+
+**Инцидент хоста 2026-08-21:** прерванный sudo-скрипт E2E унёс монтировки
+/dev/pts, /dev/shm, cgroup2, securityfs → «no such device» у GUI и сломанный
+Docker. Восстановлено вручную (mount devpts/tmpfs/cgroup2/securityfs +
+restart apparmor/docker). Урок: любые loop/chroot операции — только в
+контейнере (теперь так и есть).
+
+**Осталось проверить:** полный сквозной install-тест через сам GUI Calamares в
+QEMU (мастер → разметка → unpackfs → GRUB) на реальном клике.
+
+---
+
+## 0a. Состояние до 2026-08-21 (2026-08-15)
 
 **Графический десктоп + установщик (сделано):**
 - KDE Plasma 6 на **X11** (Xorg), дисплейный менеджер **SDDM**. Wayland

@@ -9,10 +9,10 @@ windowPlacement: center
 strings:
     productName:         Foxiwium Linux
     shortProductName:    Foxiwium
-    version:             1.0
-    shortVersion:        1.0
-    versionedName:       Foxiwium Linux 1.0 (Fenrir)
-    shortVersionedName:  Foxiwium 1.0
+    version:             2.0
+    shortVersion:        2.0
+    versionedName:       Foxiwium Linux 2.0 (Garmr)
+    shortVersionedName:  Foxiwium 2.0
     bootloaderEntryName: Foxiwium Linux
     productUrl:          https://example.com
     supportUrl:          https://example.com
