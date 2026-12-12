@@ -34,10 +34,10 @@ case "$ARCH" in
     *) echo "unsupported ARCH=$ARCH (amd64|i386)" >&2; exit 1 ;;
 esac
 MARKER="$ROOTFS/.foxiwium-complete"
-# Release naming: foxiwium-<version>-<Codename>-<arch>.iso
+# Release naming: foxiwium-<version>-<Codename>-<arch>-<date>.iso
 # Bump VERSION/CODENAME here together with rootfs-overlay/etc/os-release.
-VERSION="2.0"; CODENAME="Garmr"
-ISO="$BUILD/foxiwium-${VERSION}-${CODENAME}-${ARCH}.iso"
+VERSION="2.0"; CODENAME="Garmr"; BUILD_DATE="2026-12-06"
+ISO="$BUILD/foxiwium-${VERSION}-${CODENAME}-${ARCH}-${BUILD_DATE}.iso"
 SQUASHFS_COMP="${SQUASHFS_COMP:-zstd}"
 
 # Never hard-code /dev/null in redirects (see build-rootfs.sh): if /dev/null is
@@ -90,6 +90,7 @@ sudo mksquashfs "$ROOTFS" "$ISO_DIR/live/filesystem.squashfs" \
     -noappend -comp "$SQUASHFS_COMP" -Xcompression-level 15 \
     -wildcards -e 'proc/*' 'sys/*' 'dev/*' 'run/*' 'tmp/*' 'var/cache/*' 'var/log/*' \
     >"$NULL_TARGET"
+test -s "$ISO_DIR/live/filesystem.squashfs" || { echo "[iso] FATAL: squashfs not created" >&2; exit 1; }
 
 cp "$PROJECT_DIR/grub/grub.cfg" "$ISO_DIR/boot/grub/grub.cfg"
 

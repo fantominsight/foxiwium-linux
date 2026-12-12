@@ -53,16 +53,40 @@ cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
 say "applying rootfs-overlay (apt repo, NM DNS, calamares)"
 cp -a "$OVERLAY/etc/." "$ROOTFS/etc/"
 cp -a "$OVERLAY/usr/." "$ROOTFS/usr/"
+find "$OVERLAY" -mindepth 1 -type d -printf '%P\n' \
+    | while IFS= read -r rel; do
+        [[ -n "$rel" ]] || continue
+        chmod 0755 "$ROOTFS/$rel"
+    done
 
 say "installing bootloader packages (grub-pc + efi signed + shim)"
 chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get update -qq
 chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     grub-pc grub-pc-bin grub-efi-amd64-bin grub-efi-amd64-signed shim-signed \
-    efibootmgr os-prober network-manager
+    efibootmgr os-prober network-manager \
+    xserver-xorg-video-amdgpu firmware-amd-graphics firmware-realtek \
+    libgl1-mesa-dri libglx-mesa0 mesa-va-drivers mesa-vdpau-drivers
+
+say "enforce SDDM as sole display manager (no LightDM)"
+chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq \
+    lightdm lightdm-gtk-greeter lightdm-autologin-greeter >"$NULL_TARGET" 2>&1 || true
+rm -f "$ROOTFS/etc/systemd/system/display-manager.service"
+rm -f "$ROOTFS/lib/systemd/system/lightdm.service" "$ROOTFS/usr/lib/systemd/system/lightdm.service"
+if [[ -x "$ROOTFS/usr/bin/sddm" ]]; then
+    printf '/usr/bin/sddm\n' > "$ROOTFS/etc/X11/default-display-manager"
+    ln -sf /lib/systemd/system/sddm.service "$ROOTFS/etc/systemd/system/display-manager.service"
+    chroot "$ROOTFS" systemctl enable sddm >"$NULL_TARGET" 2>&1 || true
+fi
+chroot "$ROOTFS" systemctl set-default graphical.target >"$NULL_TARGET" 2>&1 || true
 
 say "final resolv.conf: plain file managed by NetworkManager"
 printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$ROOTFS/etc/resolv.conf"
 chroot "$ROOTFS" systemctl disable systemd-resolved >"$NULL_TARGET" 2>&1 || true
+
+say "live identity: reset machine-id (generated fresh on each boot)"
+truncate -s 0 "$ROOTFS/etc/machine-id"
+rm -f "$ROOTFS/var/lib/dbus/machine-id"
+ln -sf /etc/machine-id "$ROOTFS/var/lib/dbus/machine-id"
 
 echo "[patch] grub/shim packages now installed:"
 chroot "$ROOTFS" dpkg -l 2>"$NULL_TARGET" \

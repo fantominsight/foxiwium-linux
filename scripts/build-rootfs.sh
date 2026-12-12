@@ -92,6 +92,15 @@ kde-plasma-desktop
 sddm
 xserver-xorg
 xserver-xorg-video-nouveau
+xserver-xorg-video-amdgpu
+xserver-xorg-video-fbdev
+xserver-xorg-video-vesa
+firmware-amd-graphics
+firmware-realtek
+libgl1-mesa-dri
+libglx-mesa0
+mesa-va-drivers
+mesa-vdpau-drivers
 network-manager
 fonts-noto-core
 calamares
@@ -242,6 +251,7 @@ apt_install --no-install-recommends $PACKAGES
 if [[ -n "${KDE_PACKAGES:-}" ]]; then
     say "STEP 3b/6: desktop (Plasma on Xorg, with Recommends) ..."
     apt_install $KDE_PACKAGES
+    chroot_cmd env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq lightdm lightdm-gtk-greeter 2>"$NULL_TARGET" || true
 fi
 
 # Telegram Desktop: REMOVED from Debian trixie (only telegram-send remains).
@@ -274,7 +284,11 @@ if [[ -n "${KDE_PACKAGES:-}" ]]; then
     # expects); the overlay 10-eth.network is then inert.
     chroot_cmd systemctl disable systemd-networkd systemd-resolved || true
     chroot_cmd systemctl enable NetworkManager
-    chroot_cmd systemctl enable sddm
+    chroot_cmd apt-get purge -y -qq lightdm lightdm-gtk-greeter 2>"$NULL_TARGET" || true
+    if [[ -x "$ROOTFS/usr/bin/sddm" ]]; then
+        printf '/usr/bin/sddm\n' | sudo tee "$ROOTFS/etc/X11/default-display-manager" >"$NULL_TARGET"
+        chroot_cmd systemctl enable sddm
+    fi
     chroot_cmd systemctl set-default graphical.target
 
     say "STEP 4b/6: force X11 (no Wayland) ..."
@@ -309,6 +323,11 @@ install_fixed_resolvconf
 say "STEP 5/6: apply branding overlay ..."
 sudo cp -a "$OVERLAY/etc/." "$ROOTFS/etc/"
 sudo cp -a "$OVERLAY/usr/." "$ROOTFS/usr/"
+sudo find "$OVERLAY" -mindepth 1 -type d -printf '%P\n' \
+    | while IFS= read -r rel; do
+        [[ -n "$rel" ]] || continue
+        sudo chmod 0755 "$ROOTFS/$rel"
+    done
 sudo chmod 0755 "$ROOTFS/usr/local/bin/fox-help"
 sudo chmod 0644 "$ROOTFS/etc/profile.d/foxiwium.sh"
 # Installer + autostart scripts and calamares helpers
@@ -363,6 +382,9 @@ fi
 say "STEP 6/6: cleanup and finalize ..."
 install_fixed_resolvconf
 sudo rm -f "$ROOTFS/etc/apt/apt.conf.d/99force-ipv4"
+sudo truncate -s 0 "$ROOTFS/etc/machine-id"
+sudo rm -f "$ROOTFS/var/lib/dbus/machine-id"
+sudo ln -sf /etc/machine-id "$ROOTFS/var/lib/dbus/machine-id"
 chroot_cmd apt-get clean
 sudo rm -rf "$ROOTFS/var/lib/apt/lists" "$ROOTFS/var/cache/apt/archives"
 sudo rm -f "$ROOTFS/root/.bash_history"
